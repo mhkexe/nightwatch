@@ -48,13 +48,19 @@ flowchart TD
 `main.py` exposes `GET /health` and `POST /decide`. The request handler rejects
 malformed JSON, including non-standard JSON constants, then delegates field and
 event-type validation to `app/models.py`. Event timestamps use the Byte City
-`+06:00` format.
+`+06:00` format. A `SESSION_START` must use sequence 1.
 
 `app/session.py` owns `SessionStore` and the per-session state. It serializes
 work with a session lock, processes the next expected sequence, buffers
 out-of-order events until the configured gap timeout, and caches processed
 responses. Repeating the same sequence and payload returns the original
 response; reusing a sequence number with a different payload is rejected.
+When an event reaches its turn, its timestamp must be later than the previous
+processed event's; an invalid timestamp returns `400 INVALID_FIELD` without
+consuming its sequence number.
+Retries are idempotent when `session_id`, `seq`, and all event payload fields
+match; `received_at` may differ. Reusing the sequence with any other payload
+difference returns `409 PAYLOAD_MISMATCH`.
 
 ### Rule compilation and evaluation
 
@@ -67,12 +73,17 @@ operators before the rule can be used. Compilation results are cached, duplicate
 in-flight compilation is shared, and Gemini calls are bounded by a timeout and
 concurrency limit. If a rule still cannot be compiled, the session start or
 rules update fails instead of applying an uncompiled rule.
+Compiler facts are restricted to the event fields, built-ins and expanded
+history features listed in the rule-language keyword table; unrecognized facts
+are treated as missing.
 
 `app/features.py` computes supported facts from the current event and session
 history, including time-window counts, sums, maxima, distinct entities, and
 elapsed-time facts. `app/engine.py` evaluates the resulting conditions in
-priority and ID order, applies the challenge's decision and stop rules, updates
-balances and holds, and constructs the response.
+priority and ID order. Among matched rules, `DECLINE` takes precedence over
+`HOLD`, which takes precedence over `APPROVE`; `reason_codes` includes only
+reasons from matched rules with the winning decision. The engine applies the
+challenge's stop rules, updates balances and holds, and constructs the response.
 
 ### State and deployment boundary
 
@@ -123,6 +134,17 @@ gcloud auth application-default login
 
 Alternatively, export `GEMINI_API_KEY` instead of configuring Vertex AI. Keep
 credentials out of source control; `.env` files are ignored by Git.
+
+To manually check Gemini model access with an interactive prompt, run:
+
+```bash
+python scripts/try_gemini.py
+```
+
+Choose one or more listed models, then enter a prompt (or press Enter to use
+the default `Reply with exactly OK.`). This is an optional diagnostic utility;
+it is separate from the API service and does not participate in transaction
+decisions.
 
 Start the API:
 
