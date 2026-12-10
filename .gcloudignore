@@ -1,0 +1,14 @@
+.gcloudignore
+.git
+.gitignore
+.env
+.env.*
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+docs/
+scripts/
+test-results/
+tests/
+test/
