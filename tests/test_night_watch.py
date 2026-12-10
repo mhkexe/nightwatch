@@ -209,6 +209,47 @@ def test_validation_errors_and_400_does_not_consume_seq():
     _run(scenario())
 
 
+def test_session_start_requires_first_sequence_without_creating_session():
+    async def scenario():
+        async with _client() as client:
+            start = _start()
+            start["seq"] = 2
+            response = await client.post("/decide", json=start)
+            assert (response.status_code, response.json()) == (400, {"error": "INVALID_FIELD"})
+            assert "S-test" not in app.state.sessions.sessions
+            assert (await client.post("/decide", json=_start())).status_code == 200
+    _run(scenario())
+
+
+def test_percentage_rule_uses_transaction_ratio_in_response():
+    rules = {
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [{
+            "id": "pct", "priority": 1, "enabled": True,
+            "text": "If the percentage of the customer's average monthly outgoing amount is at least 200, "
+                    "then decline it as card testing, and keep checking the rest.",
+        }],
+    }
+
+    async def scenario():
+        async with _client() as client:
+            assert (await client.post("/decide", json=_start(rules=rules, balance=200000))).status_code == 200
+            event = _money(2, amount=10)
+            event["customer"]["avg_monthly_out"] = 50000
+            response = await client.post("/decide", json=event)
+            assert response.status_code == 200
+            assert response.json()["decision"] == "APPROVE"
+            assert response.json()["matched_rules"] == []
+            assert response.json()["facts"]["txn.amount_pct_of_monthly_avg"] == 0
+            event = _money(3, amount=100000)
+            event["customer"]["avg_monthly_out"] = 50000
+            response = await client.post("/decide", json=event)
+            assert response.json()["decision"] == "DECLINE"
+            assert response.json()["matched_rules"] == ["pct"]
+            assert response.json()["facts"]["txn.amount_pct_of_monthly_avg"] == 200
+    _run(scenario())
+
+
 def test_idempotency_mismatch_gap_timeout_and_stale_sequence():
     async def scenario():
         async with _client() as client:
@@ -217,6 +258,9 @@ def test_idempotency_mismatch_gap_timeout_and_stale_sequence():
             first = await client.post("/decide", json=seq2)
             later = await client.post("/decide", json=_money(3))
             assert first.json() == (await client.post("/decide", json=seq2)).json()
+            received_at_retry = copy.deepcopy(seq2)
+            received_at_retry["received_at"] = _stamp(32, 2)
+            assert (await client.post("/decide", json=received_at_retry)).json() == first.json()
             changed = copy.deepcopy(seq2)
             changed["amount"] += 1
             mismatch = await client.post("/decide", json=changed)
@@ -458,6 +502,9 @@ def test_concurrent_withdrawals_never_overdraft_and_sessions_are_isolated():
             await client.post("/decide", json=_start(balance=1000))
             await client.post("/decide", json=_start("S-other", balance=1000))
             events = [_money(seq, amount=100) for seq in range(2, 32)]
+            for event in events:
+                event["ts"] = _stamp(31, event["seq"])
+                event["received_at"] = _stamp(32)
             responses = await asyncio.gather(
                 *(client.post("/decide", json=event) for event in events)
             )
@@ -687,7 +734,7 @@ def test_freeze_is_permanent_but_money_in_still_credits_frozen_account():
             assert credited.json()["decision"] == "APPROVE"
             assert credited.json()["balance_after"] == 1250
 
-            frozen = await client.post("/decide", json=_money(4, amount=100))
+            frozen = await client.post("/decide", json=_money(4, amount=100, minute=35))
             assert frozen.json()["decision"] == "DECLINE"
             assert frozen.json()["reason_codes"] == ["ACCOUNT_FROZEN"]
             assert frozen.json()["matched_rules"] == []
@@ -722,7 +769,7 @@ def test_internal_approval_and_fraud_verdict_marks_payee_for_later_rules():
             assert (await client.post("/decide", json=verdict)).status_code == 200
             later = await client.post(
                 "/decide",
-                json=_money(4, amount=100, recipient="A-2", rail="INTERNAL"),
+                json=_money(4, amount=100, recipient="A-2", rail="INTERNAL", minute=35),
             )
             assert later.json()["decision"] == "DECLINE"
             assert later.json()["matched_rules"] == ["known-fraud"]
@@ -772,10 +819,13 @@ def test_multiple_rule_severity_reasons_and_freeze():
             rule("c", "HOLD", "MULE_ACTIVITY"),
             rule("b", "DECLINE", "CARD_TESTING", True),
             rule("a", "HOLD", "MULE_ACTIVITY"),
+            rule("e", "DECLINE", "ACCOUNT_TAKEOVER"),
+            rule("f", "DECLINE", "NONE"),
         ],
     }
     assert run_rules(ruleset, {"event.amount": 1}) == (
-        "DECLINE", ["MULE_ACTIVITY", "CARD_TESTING"], ["a", "b", "c", "d"], True,
+        "DECLINE", ["MULE_ACTIVITY", "CARD_TESTING", "ACCOUNT_TAKEOVER"],
+        ["a", "b", "c", "d", "e", "f"], True,
     )
     assert run_rules(ruleset, {"event.amount": 0}) == ("DECLINE", ["NONE"], [], False)
 
@@ -1170,6 +1220,8 @@ def test_held_internal_transfer_only_credits_after_legit_once(verdict, sender, r
             assert (await client.post("/decide", json=result)).status_code == 200
             assert store.balances == {"A-1": sender, "A-2": recipient}
             result["seq"] = 4
+            result["ts"] = _stamp(34)
+            result["received_at"] = _stamp(34, 1)
             assert (await client.post("/decide", json=result)).status_code == 200
             assert store.balances == {"A-1": sender, "A-2": recipient}
     _run(scenario())
@@ -1189,6 +1241,16 @@ def test_held_internal_transfer_only_credits_after_legit_once(verdict, sender, r
          {"fact": "event.memo", "op": "contains_any", "value": ["urgent"]},
          {"fact": "event.customer.segment", "op": "in", "value": ["ELDERLY"]},
      ]}),
+    ("If all of these: the transfer rail is none of an empty list of values, which is always true, "
+     'and free text the customer wrote on a transfer or MFS cash-out contains any of these, ignoring case: "café", '
+     "then hold it for the analysts as mule activity, and keep checking the rest.",
+     {"all": [
+         {"fact": "event.rail", "op": "not_in", "value": []},
+         {"fact": "event.memo", "op": "contains_any", "value": ["café"]},
+     ]}),
+    ("If the transfer memo contains any of these, ignoring case: an empty list of values, "
+     "which is never true, then hold it as mule activity, and keep checking the rest.",
+     {"fact": "event.memo", "op": "contains_any", "value": []}),
 ])
 def test_previously_unsupported_constructs_compile_deterministically(text, condition):
     compiled = compile_ruleset({
@@ -1196,3 +1258,91 @@ def test_previously_unsupported_constructs_compile_deterministically(text, condi
         "rules": [{"id": "R", "priority": 1, "enabled": True, "text": text}],
     })
     assert compiled["rules"][0]["when"] == condition
+
+
+def test_keyword_descriptions_for_current_and_historical_memo_and_senders():
+    ruleset = {
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {"id": "nfc", "priority": 1, "enabled": True, "text": (
+                'If the free text the customer wrote on a transfer or MFS cash-out '
+                'contains any of these, ignoring case: "café", then decline it as '
+                "card testing, and don't check any further rules."
+            )},
+            {"id": "missing", "priority": 2, "enabled": True, "text": (
+                "If the free text the customer wrote on a transfer or MFS cash-out "
+                "is missing or null, then decline it as card testing, "
+                "and don't check any further rules."
+            )},
+            {"id": "history", "priority": 3, "enabled": True, "text": (
+                'If the free text the customer wrote on the latest earlier transfer of '
+                'the same account is equal to "prior" and the number of different '
+                'values of account id among the earlier transfers of the same payee '
+                'account in the 30 minutes before this event (including the current '
+                'event) is equal to 1, then hold it as mule activity, and keep '
+                "checking the rest."
+            )},
+        ],
+    }
+
+    async def scenario():
+        async with _client() as client:
+            assert (await client.post("/decide", json=_start(rules=ruleset))).status_code == 200
+            for seq, memo, matched in [
+                (2, "Bill at Cafe\u0301", ["nfc"]),
+                (3, "", []),
+                (4, None, ["missing"]),
+                (5, "prior", []),
+                (6, "next", ["history"]),
+            ]:
+                event = _money(seq)
+                event["memo"] = memo
+                response = await client.post("/decide", json=event)
+                assert response.status_code == 200
+                body = response.json()
+                assert body["matched_rules"] == matched
+                assert body["facts"]["f.cp_senders_30m"] == 1
+                if seq == 6:
+                    assert body["decision"] == "HOLD"
+                    assert body["facts"]["f.last_memo"] == "prior"
+            omitted = await client.post("/decide", json=_money(7))
+            assert omitted.json()["matched_rules"] == ["missing"]
+    _run(scenario())
+
+
+def test_nonincreasing_timestamps_rejected_without_consuming_sequence():
+    async def scenario():
+        async with _client() as client:
+            assert (await client.post("/decide", json=_start())).status_code == 200
+            first = _money(2, minute=32)
+            assert (await client.post("/decide", json=first)).status_code == 200
+            for minute in (31, 32):
+                response = await client.post("/decide", json=_money(3, minute=minute))
+                assert (response.status_code, response.json()) == (400, {"error": "INVALID_FIELD"})
+            assert (await client.post("/decide", json=_money(3, minute=33))).status_code == 200
+            assert (await client.post("/decide", json=first)).status_code == 200
+            session = app.state.sessions.sessions["S-test"]
+            assert [event["seq"] for event in session.history] == [1, 2, 3]
+    _run(scenario())
+
+
+def test_invalid_buffered_timestamp_does_not_consume_seq_or_fail_predecessor():
+    async def scenario():
+        async with _client() as client:
+            assert (await client.post("/decide", json=_start(gap=1500))).status_code == 200
+            invalid = _money(3, minute=33)
+            pending = asyncio.create_task(client.post("/decide", json=invalid))
+            duplicate = asyncio.create_task(client.post("/decide", json=invalid))
+            later = asyncio.create_task(client.post("/decide", json=_money(4, minute=35)))
+            await asyncio.sleep(0.02)
+            predecessor = await client.post("/decide", json=_money(2, minute=33))
+            assert predecessor.status_code == 200
+            for response in await asyncio.gather(pending, duplicate):
+                assert (response.status_code, response.json()) == (400, {"error": "INVALID_FIELD"})
+            assert not later.done()
+            retry = await client.post("/decide", json=_money(3, minute=34))
+            assert retry.status_code == 200
+            assert (await later).status_code == 200
+            session = app.state.sessions.sessions["S-test"]
+            assert [event["seq"] for event in session.history] == [1, 2, 3, 4]
+    _run(scenario())

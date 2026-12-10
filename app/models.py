@@ -175,6 +175,8 @@ def validate_request(event: Any) -> dict:
     kind = event["type"]
     if kind not in EVENT_TYPES:
         raise RequestError("UNKNOWN_TYPE")
+    if kind == "SESSION_START" and event["seq"] != 1:
+        raise RequestError("INVALID_FIELD")
     required = REQUIRED_FIELDS[kind]
     if required - event.keys() or any(event.get(key) is None for key in required):
         raise RequestError("MISSING_FIELD")
@@ -235,7 +237,8 @@ def validate_request(event: Any) -> dict:
 
 
 def canonical_payload(event: dict) -> str:
-    return json.dumps(event, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    payload = {key: value for key, value in event.items() if key != "received_at"}
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
 def event_fields(event: dict) -> dict:

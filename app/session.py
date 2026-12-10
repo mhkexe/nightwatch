@@ -1,10 +1,11 @@
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from .engine import process_event
 from .llm_compiler import GeminiRuleCompiler
-from .models import RequestError, canonical_payload, event_fields
+from .models import RequestError, canonical_payload, event_fields, parse_timestamp
 
 
 @dataclass
@@ -22,6 +23,7 @@ class SessionState:
     hold_capacity: int
     gap_timeout_ms: int
     next_expected_seq: int = 1
+    last_processed_ts: datetime | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     history: list[dict] = field(default_factory=list)
     processed: dict[int, tuple[str, int, dict]] = field(default_factory=dict)
@@ -134,12 +136,16 @@ class SessionStore:
     async def _process_and_record(
         self, session: SessionState, event: dict, payload: str,
     ) -> tuple[int, dict]:
+        timestamp = parse_timestamp(event["ts"])
+        if session.last_processed_ts is not None and timestamp <= session.last_processed_ts:
+            raise RequestError("INVALID_FIELD")
         event = event_fields(event)
         status, response = await process_event(session, event, self.gemini_compiler)
         result = (status, response)
         session.processed[event["seq"]] = (payload, status, response)
         session.processed_events[event["seq"]] = event
         session.next_expected_seq = event["seq"] + 1
+        session.last_processed_ts = timestamp
         return result
 
     async def _drain(self, session: SessionState) -> None:
@@ -157,6 +163,10 @@ class SessionStore:
                 )
                 if not pending.future.done():
                     pending.future.set_result(result)
+            except RequestError as exc:
+                if not pending.future.done():
+                    pending.future.set_exception(exc)
+                break
             except Exception as exc:
                 if not pending.future.done():
                     pending.future.set_exception(exc)

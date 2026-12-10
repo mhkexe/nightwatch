@@ -6,7 +6,29 @@ import unicodedata
 from functools import lru_cache
 from typing import Any
 
+from .features import FEATURES
+
 logger = logging.getLogger(__name__)
+
+EVENT_FACTS = {
+    "event.type", "event.amount", "event.account_id", "event.customer.id",
+    "event.customer.segment", "event.customer.age_band", "event.customer.account_age_days",
+    "event.customer.last_active_days", "event.customer.avg_monthly_out",
+    "event.customer.home_geo", "event.geo", "event.device_id", "event.rail",
+    "event.memo", "event.counterparty.account_id", "event.counterparty.bank",
+    "event.counterparty.name", "event.counterparty.first_seen", "event.agent_id",
+    "event.card_id", "event.merchant.id", "event.merchant.category",
+    "event.merchant.country", "event.entry_mode", "event.biller_category",
+    "event.source", "event.source_country", "event.success", "event.old_device_id",
+    "event.new_device_id", "event.method", "event.beneficiary.account_id",
+    "event.beneficiary.bank", "event.beneficiary.name", "event.ref_seq", "event.verdict",
+}
+BUILTIN_FACTS = {
+    "account.balance", "txn.hour", "txn.geo_is_home", "txn.amount_pct_of_monthly_avg",
+    "counterparty.is_new", "counterparty.first_seen_days", "counterparty.confirmed_fraud",
+    "counterparty.mins_since_beneficiary_add",
+}
+VALID_FACTS = EVENT_FACTS | BUILTIN_FACTS | set(FEATURES)
 
 OPERATORS = {
     "eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in",
@@ -302,7 +324,7 @@ def _requires_llm(condition_text: str) -> bool:
 
 _SEPARATOR = re.compile(
     r"(?:,\s*(?:(and|or)\b\s+)?|\s+\b(and|or)\b\s+)"
-    r"(?=(?:the\b|this\b|their\b|whether\b|it is not\b|"
+    r"(?=(?:the\b|this\b|their\b|whether\b|it is not\b|free text\b|what\b|"
     r"either\b|both\b|all of\b|any one of\b|"
     r"(?:a|an)\s+(?:elderly|salaried|business|student|expat|general)\b))",
     re.IGNORECASE,
@@ -317,6 +339,15 @@ _COMPARISON = re.compile(
 )
 _WINDOW = re.compile(r"\b(?:in|during|over)\s+(?:the\s+)?(\d+)\s+minutes?\b", re.I)
 _STRING = r'"(?:\\.|[^"\\])*"'
+_MEMO_DESCRIPTION = re.compile(
+    r"\bfree text (?:the customer|they) wrote (?:on|in|for) "
+    r"(?:(?:a|an|the|their) )?(?:(?:latest|last|earlier) )*"
+    r"(?:transfer|(?:mfs )?cash-outs?)\b",
+    re.I,
+)
+_DISTINCT_ACCOUNT_IDS = re.compile(
+    r"\bdifferent values of (?:event\.)?account[ _]id\b", re.I,
+)
 _ELAPSED_PATTERNS = tuple(
     (re.compile(pattern, re.I), fact)
     for pattern, fact in (
@@ -352,7 +383,7 @@ def _feature_fact(subject: str) -> str | None:
         return "f.new_device"
     if "method" in s and "password reset" in s:
         return "f.last_reset_method"
-    if "memo" in s or "message" in s:
+    if "memo" in s or "message" in s or _MEMO_DESCRIPTION.search(s):
         if "outgoing" in s or ("transfer" in s and "cash-out" in s):
             return "f.last_out_memo"
         if "transfer" in s:
@@ -401,7 +432,10 @@ def _feature_fact(subject: str) -> str | None:
             else:
                 name = {5: "f.card_cnt_5m", 10: "f.card_count_10m",
                         15: "f.card_txn_15m", 30: "f.card_30m"}.get(window)
-    elif ("sender" in s or "sending" in s or "accounts" in s or "payers" in s) and ("payee" in s or "recipient" in s):
+    elif (
+        "sender" in s or "sending" in s or "accounts" in s or "payers" in s
+        or (_DISTINCT_ACCOUNT_IDS.search(s) and "transfer" in s)
+    ) and ("payee" in s or "recipient" in s):
         if window == 15 and included:
             name = "f.senders_15m"
         elif window == 30 and included:
@@ -416,7 +450,7 @@ def _feature_fact(subject: str) -> str | None:
         name = "f.dev_people_60m" if window == 60 and not included else None
     elif "device" in s and "transfer" in s and "cash-out" in s:
         name = "f.dev_big_60m" if window == 60 and not included and "10000" in s else None
-    elif "failed login" in s:
+    elif "failed login" in s or "failed to log in" in s:
         if not included and window == 25:
             name = "f.failed_25m"
         elif not included and window in {20, 30, 45, 60}:
@@ -453,10 +487,14 @@ def _literal(text: str) -> Any:
 
 
 def _subject_fact(subject: str) -> str:
+    s = subject.lower()
+    if re.search(r"\b(?:percent|percentage)\b", s) and re.search(
+        r"\b(?:average|avg) monthly outgoing\b", s,
+    ):
+        return "txn.amount_pct_of_monthly_avg"
     feature = _feature_fact(subject)
     if feature:
         return feature
-    s = subject.lower()
     fields = (
         (r"\bamount as a percentage of\b", "txn.amount_pct_of_monthly_avg"),
         (r"\b(?:location|geo) is (?:the customer's |their )?home", "txn.geo_is_home"),
@@ -467,16 +505,38 @@ def _subject_fact(subject: str) -> str:
         (r"\b(?:age band|aged)\b", "event.customer.age_band"),
         (r"\b(?:entry mode|used online|at a point of sale)\b", "event.entry_mode"),
         (r"\bmerchant'?s? country\b", "event.merchant.country"),
-        (r"\bmerchant'?s? category\b", "event.merchant.category"),
-        (r"\b(?:biller|bill) category\b", "event.biller_category"),
+        (r"\bmerchant'?s? category\b|\bwhat the merchant sells\b", "event.merchant.category"),
+        (r"\b(?:merchant'?s? (?:id|identifier)|identifier of the merchant)\b", "event.merchant.id"),
+        (r"\b(?:biller|bill) category\b|\bwhat kind of bill\b", "event.biller_category"),
         (r"\b(?:customer'?s? )?account age (?:in )?days\b|\bdays since (?:the )?account was opened\b", "event.customer.account_age_days"),
-        (r"\bdays since (?:the )?customer was last active\b", "event.customer.last_active_days"),
+        (r"\bdays since (?:the )?customer (?:was )?last active\b", "event.customer.last_active_days"),
         (r"\b(?:customer'?s? )?(?:average|avg) monthly outgoing\b", "event.customer.avg_monthly_out"),
-        (r"\b(?:customer'?s? )?(?:home city|home geo)\b", "event.customer.home_geo"),
+        (r"\b(?:customer'?s? )?(?:home city|home geo|usual city or district)\b", "event.customer.home_geo"),
+        (r"\b(?:customer'?s? (?:id|identifier)|identifier of the customer)\b", "event.customer.id"),
+        (r"\b(?:saved payee|beneficiary)'?s? account\b", "event.beneficiary.account_id"),
+        (r"\b(?:saved payee|beneficiary)'?s? bank\b", "event.beneficiary.bank"),
+        (r"\b(?:saved payee|beneficiary)'?s? name\b", "event.beneficiary.name"),
+        (r"\b(?:payee|recipient)'?s? (?:account|account id|account identifier)\b", "event.counterparty.account_id"),
         (r"\b(?:payee|recipient)'?s? bank\b", "event.counterparty.bank"),
         (r"\b(?:payee|recipient)'?s? name\b", "event.counterparty.name"),
+        (r"\b(?:date (?:this )?customer first paid (?:this )?(?:payee|recipient)|(?:payee|recipient)'?s? first seen date)\b", "event.counterparty.first_seen"),
+        (r"\b(?:customer'?s? own account|account id of (?:this|the) event)\b", "event.account_id"),
+        (r"\b(?:event type|type of (?:this|the) event)\b", "event.type"),
+        (r"\b(?:event location|event geo|where this event was made)\b", "event.geo"),
+        (r"\b(?:device used|device id of (?:this|the) event)\b", "event.device_id"),
+        (r"\b(?:mfs )?agent (?:id|identifier|who paid the cash out)\b", "event.agent_id"),
+        (r"\b(?:card (?:id|identifier|used)|identifier of the card)\b", "event.card_id"),
+        (r"\b(?:salary source|who paid the salary)\b", "event.source"),
+        (r"\b(?:remittance source country|where the remittance came from)\b", "event.source_country"),
+        (r"\b(?:whether the login worked|login success)\b", "event.success"),
+        (r"\b(?:old device|device before the change)\b", "event.old_device_id"),
+        (r"\b(?:new device|device after the change)\b", "event.new_device_id"),
+        (r"\b(?:reset method|how the password was reset)\b", "event.method"),
+        (r"\b(?:verdict reference sequence|sequence of the earlier event the verdict is about)\b", "event.ref_seq"),
+        (r"\b(?:analyst verdict|verdict)\b", "event.verdict"),
         (r"\b(?:transfer )?rail\b", "event.rail"),
         (r"\b(?:transfer |cash-out )?memo\b", "event.memo"),
+        (_MEMO_DESCRIPTION, "event.memo"),
         (r"\bavailable balance\b", "account.balance"),
         (r"\bbalance before (?:this|the) payment\b", "account.balance"),
         (r"\bamount\b", "event.amount"),
@@ -512,7 +572,11 @@ def _parse_leaf(text: str) -> dict:
     ) if "has failed to log in" in lowered else None
     if failed_count:
         window = int(failed_count.group(2))
-        fact = f"f.failed_logins_{window}m" if window in {20, 30, 45, 60} else "unknown.undefined"
+        fact = (
+            "f.failed_25m" if window == 25
+            else f"f.failed_logins_{window}m" if window in {20, 30, 45, 60}
+            else "unknown.undefined"
+        )
         return {"fact": fact, "op": "gte", "value": int(failed_count.group(1))}
     if " ago" in lowered or "happened at hour" in lowered or "percent of average" in lowered:
         for pattern, fact in _ELAPSED_PATTERNS:
@@ -536,7 +600,8 @@ def _parse_leaf(text: str) -> dict:
             return {"fact": _subject_fact(subject), "op": "is_missing", "value": None}
         if "one of" in op_text or "none of" in op_text or op_text.startswith("contains"):
             op = "not_in" if "none of" in op_text else "in" if "one of" in op_text else "contains_any"
-            tail = re.sub(r"^(?:these\s*:\s*|:\s*|an empty list of values,?\s*which is (?:never|always) true$)", "", tail, flags=re.I)
+            tail = re.sub(r"^(?:these\s*)?:?\s*", "", tail, flags=re.I)
+            tail = re.sub(r"^an empty list of values,?\s*which is (?:never|always) true$", "", tail, flags=re.I)
             if not tail:
                 values = []
             else:
@@ -694,9 +759,64 @@ def _compile_text(text: str) -> tuple[dict, str]:
     normalized = _normalize(text)
     decision, reason, freeze, stop = _outcome(normalized)
     condition = _parse_condition(normalized)
+    _normalize_condition_facts(condition)
     if not validate_condition(condition):
         raise ValueError("invalid compiled condition")
     return condition, f"{decision}|{reason}|{int(freeze)}|{int(stop)}"
+
+
+def _condition_leaves(condition: dict) -> list[dict]:
+    if "fact" in condition:
+        return [condition]
+    if "not" in condition:
+        return _condition_leaves(condition["not"])
+    return [
+        leaf
+        for child in condition.get("all", condition.get("any", []))
+        for leaf in _condition_leaves(child)
+    ]
+
+
+def _normalize_condition_facts(condition: dict) -> None:
+    for leaf in _condition_leaves(condition):
+        if leaf["fact"] not in VALID_FACTS:
+            leaf["fact"] = "unknown.undefined"
+
+
+def correct_percentage_facts(text: str, condition: dict) -> None:
+    unquoted = re.sub(_STRING, '""', text)
+    if not re.search(
+        r"\b(?:percent|percentage)\b[^,;]*\b(?:average|avg) monthly outgoing\b"
+        r"|\b(?:average|avg) monthly outgoing\b[^,;]*\b(?:percent|percentage)\b",
+        unquoted, re.I,
+    ):
+        return
+    leaves = _condition_leaves(condition)
+    if len(leaves) == 1 and leaves[0]["fact"] == "txn.amount_pct_of_monthly_avg":
+        return
+    try:
+        expected = _condition_leaves(_parse_structured_condition(_normalize(text)))
+    except ValueError:
+        expected = []
+    if expected and not any(
+        leaf["fact"] == "txn.amount_pct_of_monthly_avg" for leaf in expected
+    ):
+        return
+    if len(expected) != len(leaves):
+        raise ValueError("cannot safely disambiguate percentage and monthly average")
+    if any(
+        actual.get("op") != parsed.get("op") or actual.get("value") != parsed.get("value")
+        for actual, parsed in zip(leaves, expected)
+    ):
+        raise ValueError("cannot safely align percentage comparison")
+    for actual, parsed in zip(leaves, expected):
+        if parsed["fact"] == "txn.amount_pct_of_monthly_avg":
+            actual["fact"] = "txn.amount_pct_of_monthly_avg"
+        elif (
+            parsed["fact"] == "event.customer.avg_monthly_out"
+            and actual["fact"] == "txn.amount_pct_of_monthly_avg"
+        ):
+            actual["fact"] = "event.customer.avg_monthly_out"
 
 
 def _ruleset_inputs(ruleset: dict) -> tuple[dict, list[tuple[str, int, str]]]:

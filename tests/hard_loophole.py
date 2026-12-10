@@ -211,8 +211,8 @@ async def test_2_features_and_builtins(client: httpx.AsyncClient):
     await post(client, {
         "session_id": sid,
         "seq": 1,
-        "ts": "2026-12-10T22:00:00+06:00",
-        "received_at": "2026-12-10T22:00:00+06:00",
+        "ts": "2026-12-10T21:59:00+06:00",
+        "received_at": "2026-12-10T21:59:00+06:00",
         "type": "SESSION_START",
         "config": {
             "night_start": "2026-12-10T22:00:00+06:00",

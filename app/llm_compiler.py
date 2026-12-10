@@ -9,7 +9,7 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .compiler import validate_condition
+from .compiler import VALID_FACTS, correct_percentage_facts, validate_condition
 from .features import FEATURES
 
 
@@ -18,17 +18,6 @@ logger = logging.getLogger(__name__)
 HEDGE_AFTER_SECONDS = 2.0
 HARD_TIMEOUT_SECONDS = 6.5
 RETRY_BUDGET_SECONDS = 2.5
-BUILTIN_FACTS = {
-    "account.balance",
-    "txn.hour",
-    "txn.geo_is_home",
-    "txn.amount_pct_of_monthly_avg",
-    "counterparty.is_new",
-    "counterparty.first_seen_days",
-    "counterparty.confirmed_fraud",
-    "counterparty.mins_since_beneficiary_add",
-}
-VALID_FACTS = BUILTIN_FACTS | set(FEATURES)
 
 
 def _describe_feature(name: str, feature: Any) -> str:
@@ -105,11 +94,42 @@ current-event inclusion match the text exactly; "earlier" in the text means the
 current event is excluded, "including this event" means included):
 {FEATURE_GUIDE}
 
+Disambiguate these similarly worded facts exactly:
+- The percentage of the customer's average monthly outgoing amount is
+  txn.amount_pct_of_monthly_avg, never event.customer.avg_monthly_out.
+  The raw average monthly outgoing amount is event.customer.avg_monthly_out.
+- Outgoing sums excluding the current event are f.out_sum_15m, f.out_sum_30m,
+  f.out_sum_60m, and f.out_sum_90m. The only inclusive outgoing sum is
+  f.out_sum_30m_inc. No inclusive 15, 60 or 90 minute sum is defined.
+- Latest earlier transfer memo is f.last_memo; latest earlier transfer or MFS
+  cash-out memo is f.last_out_memo.
+- Distinct account IDs transferring to the same payee: inclusive 15, 30 and
+  60 minutes are f.senders_15m, f.cp_senders_30m and f.senders_to_cp_60m;
+  exclusive 60 minutes is f.payers_60m.
+- Cash-outs of the same account in 10 minutes are f.cashouts_10m; of the same
+  customer in 60 minutes are f.cash_count_60m.
+- Earlier card payment counts of the same card: 5, 10, 15, 30 minutes are
+  f.card_cnt_5m, f.card_count_10m, f.card_txn_15m, f.card_30m; 10 minutes
+  with amount at most 100 is f.small_card_10m.
+- Earlier outgoing payment counts of the same account: 10, 15, 20, 25 and
+  30 minutes are f.out_count_10m, f.out_count_15m, f.out_count_20m,
+  f.out_count_25m, f.out_count_30m; 60 minutes is f.out_cnt_60m.
+- Failed logins of the same customer: 20, 30, 45, 60 minutes are
+  f.failed_logins_20m, f.failed_logins_30m, f.failed_logins_45m,
+  f.failed_logins_60m; 25 minutes is f.failed_25m.
+- Largest card amount: 120 minutes including the current event is
+  f.card_max_120m; 30 minutes excluding it is f.card_max_30m.
+- Minutes since the latest SIM swap, device change, reset, successful login,
+  failed login or outgoing payment are respectively f.mins_since_sim_swap,
+  f.mins_since_device_change, f.mins_since_reset, f.mins_since_login,
+  f.mins_since_fail and f.mins_since_out; minutes since this payee was added
+  as beneficiary is counterparty.mins_since_beneficiary_add.
+
 If a metric, field or feature window is not in these lists (for example a
 risk score), use unknown.undefined; keep the comparison and any enclosing not.
 For outgoing payments from the same account, including transfers, cash-outs,
-card payments and bill payments, before this event, use f.out_count_<N>m for
-the specified supported window; do not include the current event.
+card payments and bill payments, use the exact count or sum keyword listed
+above for the specified window and current-event inclusion.
 Never convert a literal to another type: "the number 1" is 1, "the string
 \\"7000\\"" is "7000", true and false are booleans. Do not reject mismatched
 types; compile them as written. A list of one element is still in or not_in.
@@ -205,9 +225,7 @@ class CompiledRuleFlat(BaseModel):
 
 
 def _normalize_fact(fact: str | None) -> str:
-    if fact in VALID_FACTS or (
-        isinstance(fact, str) and fact.startswith("event.") and len(fact) > len("event.")
-    ):
+    if fact in VALID_FACTS:
         return fact
     return "unknown.undefined"
 
@@ -357,6 +375,7 @@ class GeminiRuleCompiler:
                     parsed = CompiledRuleFlat.model_validate_json(response.text)
                     when = _build_tree(parsed.nodes)
                     _restore_literals(when, literals)
+                    correct_percentage_facts(text, when)
                     break
                 except ValueError:
                     elapsed = asyncio.get_running_loop().time() - started
